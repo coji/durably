@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### @coji/durably
 
-- **better-sqlite3 13.2.0**: The Node.js SQLite driver dependency moves from 13.0.3 to 13.2.0, which bundles SQLite 3.54.1 (was 3.53.4) and loads a locally compiled binary before a prebuilt one.
+- **better-sqlite3 13.2.0**: The Node.js SQLite driver dependency moves from 13.0.3 to 13.2.0, which bundles SQLite 3.54.1 (was 3.53.4) and loads a locally compiled binary before a prebuilt one (#342).
 
 ## [0.17.0] - 2026-11-09
 
