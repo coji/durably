@@ -20,3 +20,6 @@ coverage
 
 # opensrc (local reference repos)
 opensrc/
+
+# verify-fullstack skill runs (evidence + disposable instances)
+.verify/
