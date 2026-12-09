@@ -73,31 +73,38 @@ function isAlive(pid) {
   }
 }
 
-function capture(cmd, cmdArgs, options = {}) {
+function runCmd(cmd, cmdArgs, options = {}) {
   const r = spawnSync(cmd, cmdArgs, options)
   if (r.error) throw new Error(`${cmd} failed: ${r.error.message}`)
   return r.stdout.toString().trim()
 }
 
-function listeningPid(port) {
-  const pids = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
-  if (pids.error) throw new Error(`lsof failed: ${pids.error.message}`)
-  return pids.stdout.toString().trim().split('\n').filter(Boolean).map(Number)
-}
+const listeningPid = (port) =>
+  runCmd('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
+    .split('\n')
+    .filter(Boolean)
+    .map(Number)
 
-const git = (...gitArgs) => capture('git', gitArgs, { cwd: ROOT })
+const git = (...gitArgs) => runCmd('git', gitArgs, { cwd: ROOT })
 
 // Start time + command line identify a process; a reused PID has different values.
+// Fixed locale and time zone, so launch and stop from different shells agree.
 function processIdentity(pid) {
-  const r = spawnSync('ps', ['-o', 'lstart=,command=', '-p', String(pid)])
-  return r.status === 0 ? r.stdout.toString().trim() : null
+  const r = spawnSync('ps', ['-o', 'lstart=,command=', '-p', String(pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+  })
+  return r.status === 0 ? r.stdout.toString().trim() || null : null
 }
 
 const PROBE_TIMEOUT_MS = 5000
 
-async function probe(url) {
+async function probe(url, timeoutMs = PROBE_TIMEOUT_MS) {
   const get = (path) =>
-    fetch(`${url}${path}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+    fetch(`${url}${path}`, {
+      signal: AbortSignal.timeout(
+        Math.max(1, Math.min(PROBE_TIMEOUT_MS, timeoutMs)),
+      ),
+    })
   const pageOk = await get('/')
     .then(async (r) => r.ok && (await r.text()).includes(APP_TITLE))
     .catch(() => false)
@@ -151,6 +158,7 @@ async function launch() {
     JSON.parse(readFileSync(servePkg, 'utf8')).bin['react-router-serve'],
   )
   const log = join(paths.evidence, 'server.log')
+  appendFileSync(log, `\n===== launch ${new Date().toISOString()} =====\n`)
   const logFd = openSync(log, 'a')
   const child = spawn(process.execPath, [serveBin, './build/server/index.js'], {
     cwd: APP_DIR,
@@ -181,20 +189,29 @@ async function launch() {
   writeFileSync(paths.state, JSON.stringify(state, null, 2))
 
   // On any launch failure, kill the child we just spawned and drop its instance data.
+  // child.kill() is a no-op once Node has reaped the child, so a reused PID is never hit.
   const abort = (message) => {
-    if (isAlive(child.pid)) process.kill(child.pid, 'SIGKILL')
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL')
     rmSync(paths.instance, { recursive: true, force: true })
     fail(message, { log, ...state })
   }
-  const deadline = Date.now() + 30_000
-  while (Date.now() < deadline) {
-    if (!isAlive(child.pid)) abort('server exited during startup')
-    // Ready only when OUR process owns the port: another listener could have taken it.
-    if (listeningPid(port).includes(child.pid)) {
-      const { pageOk, apiOk } = await probe(url)
-      if (pageOk && apiOk) return out({ ok: true, ...state, log })
+  try {
+    if (!state.identity)
+      abort('could not read the launched process identity (ps)')
+    const deadline = Date.now() + 30_000
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null || child.signalCode !== null)
+        abort('server exited during startup')
+      // Ready only when OUR process owns the port: another listener could have taken it.
+      if (listeningPid(port).includes(child.pid)) {
+        const { pageOk, apiOk } = await probe(url, deadline - Date.now())
+        if (pageOk && apiOk) return out({ ok: true, ...state, log })
+      }
+      await new Promise((r) => setTimeout(r, 250))
     }
-    await new Promise((r) => setTimeout(r, 250))
+  } catch (error) {
+    abort(`launch failed: ${error.message}`)
   }
   abort('server did not become ready within 30s')
 }
@@ -209,7 +226,10 @@ async function doctor() {
   const head = git('rev-parse', 'HEAD')
   const checks = {
     processAlive: alive,
-    sameProcessAsLaunch: alive && processIdentity(state.pid) === state.identity,
+    sameProcessAsLaunch:
+      alive &&
+      !!state.identity &&
+      processIdentity(state.pid) === state.identity,
     portOwnedByUs: owners.includes(state.pid),
     pageServesApp: pageOk,
     apiAnswers: apiOk,
@@ -224,19 +244,27 @@ async function doctor() {
 function stop() {
   const { paths, state } = readState(args[0])
   const identity = processIdentity(state.pid)
-  let killed = false
-  if (identity !== null && identity === state.identity) {
-    // SIGKILL: react-router-serve does not exit on SIGTERM while Durably's worker runs.
-    process.kill(state.pid, 'SIGKILL')
-    killed = true
+  if (identity !== null && identity !== state.identity) {
+    // The PID is alive but is not the process we launched: touch nothing, keep the state.
+    fail(
+      'PID belongs to a different process than the one launched; nothing killed, state kept',
+      {
+        pid: state.pid,
+        recordedIdentity: state.identity,
+        currentIdentity: identity,
+        state: paths.state,
+      },
+    )
   }
+  const killed = identity !== null
+  // SIGKILL: react-router-serve does not exit on SIGTERM while Durably's worker runs.
+  if (killed) process.kill(state.pid, 'SIGKILL')
   rmSync(paths.instance, { recursive: true, force: true })
   out({
     ok: true,
     pid: state.pid,
     killed,
-    // Not killed: the process already exited, or its PID now belongs to another process.
-    ...(killed ? {} : { note: 'recorded process not running; nothing killed' }),
+    ...(killed ? {} : { note: 'launched process had already exited' }),
     evidenceKept: paths.evidence,
   })
 }
@@ -301,6 +329,7 @@ function readRunFromDb(db, runId) {
 async function fetchRun(url, runId) {
   const res = await fetch(
     `${url}/api/durably/run?runId=${encodeURIComponent(runId)}`,
+    { signal: AbortSignal.timeout(10_000) },
   )
   return {
     status: res.status,
@@ -314,12 +343,18 @@ async function triggeredShortId(page) {
   return (await line.locator('span').textContent()).trim()
 }
 
-// Narrow table rows by every given text (unique label, job name, status).
+// Narrow table rows by every given text (unique label, job name; substring match).
 function historyRow(page, ...texts) {
   let rows = page.getByRole('row')
   for (const t of texts) rows = rows.filter({ hasText: t })
   return rows
 }
+
+// Rows whose Status cell is exactly `status` (a label chip containing the word must not match).
+const withStatus = (rows, status) =>
+  rows.filter({
+    has: rows.page().getByRole('cell', { name: status, exact: true }),
+  })
 
 // Submit a form and wait for the server action's response, so the next read is not stale.
 async function submit(page, buttonName) {
@@ -337,6 +372,7 @@ async function submit(page, buttonName) {
 async function listRuns(url, query) {
   const res = await fetch(
     `${url}/api/durably/runs?${new URLSearchParams(query)}`,
+    { signal: AbortSignal.timeout(10_000) },
   )
   expect(res.ok, `GET /runs failed (${res.status})`)
   return res.json()
@@ -360,7 +396,7 @@ async function openDetails(page, fullId, ...texts) {
     await page.getByRole('heading', { name: 'Run Details' }).waitFor()
     if ((await detailValue(page, 'ID:').textContent()).trim() === fullId)
       return (await detailValue(page, 'Status:').textContent()).trim()
-    await page.getByRole('button', { name: 'Close run details' }).click()
+    await closeDetails(page)
   }
   throw new Error(`no Run History row opens details for ${fullId}`)
 }
@@ -440,9 +476,11 @@ const journeys = {
     await rec.capture(page, '02-triggered')
 
     // SSE progress: the live panel shows n/3 while the run is leased.
-    const progress = progressPanel(page).getByText(/^[1-3]\/3$/)
-    await progress.waitFor({ timeout: 10_000 })
-    rec.record('progress', { shown: (await progress.textContent()).trim() })
+    // One call: the panel unmounts on completion, so a separate waitFor + read could miss it.
+    const shown = await progressPanel(page)
+      .getByText(/^[1-3]\/3$/)
+      .textContent({ timeout: 10_000 })
+    rec.record('progress', { shown: shown.trim() })
     await rec.capture(page, '03-progress')
 
     const output = await resultOutput(page)
@@ -453,7 +491,10 @@ const journeys = {
     rec.record('completed', { output })
     await rec.capture(page, '04-completed')
 
-    await historyRow(page, `${shortId}...`, 'process-image', 'completed')
+    await withStatus(
+      historyRow(page, `${shortId}...`, 'process-image'),
+      'completed',
+    )
       .first()
       .waitFor({ timeout: 10_000 })
     const status = await openDetails(
@@ -527,6 +568,10 @@ const journeys = {
       },
     )
     const fullId = runs[0].id
+    expect(fullId.startsWith(firstId), 'Triggered: does not match the run', {
+      firstId,
+      fullId,
+    })
 
     const output = await resultOutput(page)
     expect(
@@ -541,10 +586,13 @@ const journeys = {
       .waitFor()
     await rec.capture(page, '02-completed')
 
-    await historyRow(page, `userId=${userId}`, 'completed').waitFor({
-      timeout: 10_000,
-    })
+    await withStatus(historyRow(page, `userId=${userId}`), 'completed').waitFor(
+      {
+        timeout: 10_000,
+      },
+    )
     const status = await openDetails(page, fullId, `userId=${userId}`)
+    rec.record('details', { fullId, status })
     expect(status === 'completed', 'details status', { status })
     await rec.capture(page, '03-details')
     await closeDetails(page)
@@ -582,12 +630,12 @@ const journeys = {
     await historyRow(page, label)
       .getByRole('button', { name: 'Cancel' })
       .click({ timeout: 5_000 })
-    const cancelledRow = historyRow(page, label, 'cancelled')
+    const cancelledRow = withStatus(historyRow(page, label), 'cancelled')
     await cancelledRow.waitFor({ timeout: 10_000 })
-    rec.record('cancelled', { shortId, fullId })
-    await rec.capture(page, '01-cancelled')
     const status = await openDetails(page, fullId, label)
+    rec.record('cancelled', { shortId, fullId, status })
     expect(status === 'cancelled', 'details status', { status })
+    await rec.capture(page, '01-cancelled-details')
     await closeDetails(page)
 
     await cancelledRow.getByRole('button', { name: 'Retrigger' }).click()
@@ -623,7 +671,7 @@ async function drive() {
   if (!journey)
     fail(`unknown journey "${name}"`, { journeys: Object.keys(journeys) })
   const { state } = readState(runId)
-  const tag = `${state.runId}-${Date.now().toString(36)}`
+  const tag = `${state.runId}-${Date.now().toString(36)}-${process.pid}`
   const rec = journeyRecorder(state.evidence, name, tag)
   rec.record('start', { tag })
   const consoleErrors = []
@@ -666,4 +714,8 @@ if (!commands[command]) {
     },
   )
 }
-await commands[command]()
+try {
+  await commands[command]()
+} catch (error) {
+  fail(`${command} failed: ${error.message}`)
+}

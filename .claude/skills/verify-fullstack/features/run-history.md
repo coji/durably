@@ -22,9 +22,9 @@ Preconditions:
 - `doctor <run-id>` reports `"ok": true`.
 
 - **Create an active run.** Run `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> run-history`. The journey starts a data sync for `verify-cancel-<tag>`.
-- **Cancel.** It gets the run's full ID from `GET /api/durably/runs?...&label.userId=verify-cancel-<tag>`, then chooses `Cancel` in the row with chip `userId=verify-cancel-<tag>` within 5 s. That row shows `cancelled`, and `Run Details` for that exact ID shows `Status: cancelled`. Checkpoint `01-cancelled`.
+- **Cancel.** It gets the run's full ID from `GET /api/durably/runs?...&label.userId=verify-cancel-<tag>`, then chooses `Cancel` in the row with chip `userId=verify-cancel-<tag>` within 5 s. That row's Status cell is exactly `cancelled`, and `Run Details` for that exact ID shows `Status: cancelled` (recorded in `journey.jsonl`). Checkpoint `01-cancelled-details` (modal open).
 - **Retrigger.** It chooses `Retrigger` in the cancelled row. `GET /api/durably/runs?jobName=data-sync&label.userId=verify-cancel-<tag>` returns a second run with a different ID, and the table shows two rows with that chip. Checkpoint `02-retriggered`.
-- **Delete.** It chooses `Delete` in the cancelled row. That row detaches and one row with the chip remains. Checkpoint `03-deleted`.
+- **Delete.** It chooses `Delete` in the cancelled row. That row detaches and one row with the chip remains.
 - **Proof.** `GET /api/durably/run?runId=<cancelled id>` returns 404, `durably_runs` has no row for it, and after a reload exactly one row with the chip remains. Checkpoint `03-deleted-after-reload`; recorded as `deleted` in `journey.jsonl`.
 - **Not scripted yet:** `history-paging` (needs more than 6 runs) and a `failed` run's `Retrigger` (no job in this example fails on demand). Verify paging manually by running journeys until `Next →` is enabled; report failed-run retrigger as unreachable with this example's jobs.
 

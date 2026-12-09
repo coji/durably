@@ -13,7 +13,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - Browser actions go through `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> <journey>`; each journey opens a fresh headless browser at `/`.
 - Prefer accessible names and visible text (`getByRole`, `getByLabel`) over CSS selectors.
-- Each journey invocation uses a unique tag (`<run-id>-<base36 time>`) in its filename or `userId`, so repeated or failed attempts on the same instance do not collide.
+- Each journey invocation uses a unique tag (`<run-id>-<base36 time>-<drive pid>`) in its filename or `userId`, so repeated or failed attempts on the same instance do not collide.
 - Get the full run ID from the API, then open `Run Details` for rows whose 8-character prefix matches until the modal shows that exact ID. The table shows only the first 8 characters of a ULID, which runs created within the same ~1 s window share.
 - HTTP checks use `curl` against the `url` printed by `launch`.
 
