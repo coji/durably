@@ -21,8 +21,8 @@ Preconditions:
 - `doctor <run-id>` reports `"ok": true`.
 
 - **Open form.** Run `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> process-image`. The journey loads `/`, waits for heading `Durably - Full-Stack React Router`, and chooses `Image Processing`. Checkpoint `01-initial`.
-- **Submit.** It fills `Filename` with `verify-<tag>.jpg`, `Width` with `1024`, chooses `Process Image`, and waits for the POST to `*.data`. Text `Triggered: <8 chars>` appears, and `GET /api/durably/runs?jobName=process-image` has a run with that filename whose ID starts with those 8 chars. Checkpoint `02-triggered`.
-- **Progress.** The live progress panel (not the table) shows `1/3`, `2/3`, or `3/3` within 10 s. Checkpoint `03-progress`.
+- **Submit and progress.** It fills `Filename` with `verify-<tag>.jpg`, `Width` with `1024`, chooses `Process Image`, and waits for the POST to `*.data`. Immediately after, the live progress panel (not the table) shows `1/3`, `2/3`, or `3/3` within 10 s. Checkpoint `02-progress`.
+- **Triggered run.** Text `Triggered: <8 chars>` appears, and `GET /api/durably/runs?jobName=process-image` has a run with that filename whose ID starts with those 8 chars. Checkpoint `03-triggered`.
 - **Result.** `Completed!` appears within 20 s; its JSON has `url` equal to `https://cdn.example.com/1024/verify-<tag>.jpg`. The `Logs` panel contains `Uploaded to: <that url>`. Checkpoint `04-completed`.
 - **History and details.** A `process-image` row with the 8-char prefix shows `completed`. The journey opens `Run Details` for matching rows until `ID:` equals the full ID; its `Status:` is `completed`. Checkpoint `05-details`.
 - **Persistence.** After reload, the same exact-ID details still show `completed`. Checkpoint `06-after-reload`.
@@ -30,7 +30,7 @@ Preconditions:
 
 ## Gotchas
 
-- The progress panel is only rendered while the run is `leased` (about 1.5 s). The journey waits for it right after submit; on a very slow machine the run can finish first and the journey fails at `03-progress`. Rerun once, then check `server.log` before calling it a bug.
+- The progress panel is only rendered while the run is `leased` (about 1.5 s). The journey reads it right after submit, before any API call or capture; on a very slow machine the run can still finish first and the journey fails at the progress step. Rerun once, then check `server.log` before calling it a bug.
 - Step outputs are deleted when the run completes (`preserveSteps` default `false`), so `Run Details` shows no `Steps` list and `GET /api/durably/steps` returns `[]`. The table's `Steps` column (`3`) comes from the run's completed step count. Do not treat an empty steps list as failure.
 - `size` is random (based on a random download size). Assert `url`, not `size`.
 - `process-image` runs created within the same ~1 s window share the 8-character ID prefix the table shows. Identify the run by its filename via the API, then match the full ID in `Run Details`.

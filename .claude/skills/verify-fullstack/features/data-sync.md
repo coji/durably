@@ -20,7 +20,7 @@ Preconditions:
 - `doctor <run-id>` reports `"ok": true`.
 
 - **Submit.** Run `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> data-sync`. The journey chooses `Data Sync`, fills `User ID` with `verify-user-<tag>`, chooses `Start Sync`, and waits for the action response. `Triggered: <8 chars>` appears.
-- **Resubmit while active.** It chooses `Start Sync` again immediately. `Triggered:` shows the same 8 chars, and `GET /api/durably/runs?jobName=data-sync&label.userId=verify-user-<tag>` returns exactly one run. Checkpoint `01-resubmitted`.
+- **Resubmit while active.** It chooses `Start Sync` again immediately. `Triggered:` shows the same 8 chars, and `GET /api/durably/runs?jobName=data-sync&label.userId=verify-user-<tag>` returns exactly one run whose ID starts with those 8 chars. Checkpoint `01-resubmitted`.
 - **Result.** `Completed!` appears within 20 s with `synced + failed === 10`, and the log line `Sync complete: <synced> synced, <failed> failed` is visible. Checkpoint `02-completed`.
 - **History.** The row with chip `userId=verify-user-<tag>` shows `completed`; `Run Details` for that exact ID shows `Status: completed`. Checkpoint `03-details`.
 - **Proof.** `GET /api/durably/run?runId=<id>` returns the same `synced` count and `labels.userId`, and `durably_runs` has the run as `completed`. Recorded as `second-view` in `journey.jsonl`.

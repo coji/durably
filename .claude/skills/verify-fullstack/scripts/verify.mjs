@@ -98,11 +98,12 @@ function processIdentity(pid) {
 
 const PROBE_TIMEOUT_MS = 5000
 
-async function probe(url, timeoutMs = PROBE_TIMEOUT_MS) {
+// Each request gets at most PROBE_TIMEOUT_MS and never runs past `deadline` (epoch ms).
+async function probe(url, deadline = Infinity) {
   const get = (path) =>
     fetch(`${url}${path}`, {
       signal: AbortSignal.timeout(
-        Math.max(1, Math.min(PROBE_TIMEOUT_MS, timeoutMs)),
+        Math.max(1, Math.min(PROBE_TIMEOUT_MS, deadline - Date.now())),
       ),
     })
   const pageOk = await get('/')
@@ -186,8 +187,6 @@ async function launch() {
     startedAt: new Date().toISOString(),
     evidence: paths.evidence,
   }
-  writeFileSync(paths.state, JSON.stringify(state, null, 2))
-
   // On any launch failure, kill the child we just spawned and drop its instance data.
   // child.kill() is a no-op once Node has reaped the child, so a reused PID is never hit.
   const abort = (message) => {
@@ -197,6 +196,7 @@ async function launch() {
     fail(message, { log, ...state })
   }
   try {
+    writeFileSync(paths.state, JSON.stringify(state, null, 2))
     if (!state.identity)
       abort('could not read the launched process identity (ps)')
     const deadline = Date.now() + 30_000
@@ -205,7 +205,7 @@ async function launch() {
         abort('server exited during startup')
       // Ready only when OUR process owns the port: another listener could have taken it.
       if (listeningPid(port).includes(child.pid)) {
-        const { pageOk, apiOk } = await probe(url, deadline - Date.now())
+        const { pageOk, apiOk } = await probe(url, deadline)
         if (pageOk && apiOk) return out({ ok: true, ...state, log })
       }
       await new Promise((r) => setTimeout(r, 250))
@@ -244,11 +244,19 @@ async function doctor() {
 function stop() {
   const { paths, state } = readState(args[0])
   const identity = processIdentity(state.pid)
+  if (identity === null && isAlive(state.pid)) {
+    // ps failed (not "no such process"): we cannot tell whose PID this is, so keep everything.
+    fail(
+      'cannot read the identity of the recorded PID (ps failed); nothing killed, state kept',
+      { pid: state.pid, state: paths.state },
+    )
+  }
   if (identity !== null && identity !== state.identity) {
     // The PID is alive but is not the process we launched: touch nothing, keep the state.
     fail(
-      'PID belongs to a different process than the one launched; nothing killed, state kept',
+      'PID belongs to a different process than the one launched; nothing killed, state kept. If the launched server is gone (e.g. after a reboot), delete `instance` by hand',
       {
+        instance: paths.instance,
         pid: state.pid,
         recordedIdentity: state.identity,
         currentIdentity: identity,
@@ -460,6 +468,14 @@ const journeys = {
     await page.getByLabel('Width').fill('1024')
     rec.record('submit', { filename, width: 1024 })
     await submit(page, 'Process Image')
+    // SSE progress first: the live panel exists only while the run is leased (~1.5 s),
+    // so read it before any API call or capture. One call, since it unmounts on completion.
+    const shown = await progressPanel(page)
+      .getByText(/^[1-3]\/3$/)
+      .textContent({ timeout: 10_000 })
+    rec.record('progress', { shown: shown.trim() })
+    await rec.capture(page, '02-progress')
+
     const shortId = await triggeredShortId(page)
     const [mine] = await waitForRuns(
       state.url,
@@ -473,15 +489,7 @@ const journeys = {
       fullId,
     })
     rec.record('triggered', { shortId, fullId })
-    await rec.capture(page, '02-triggered')
-
-    // SSE progress: the live panel shows n/3 while the run is leased.
-    // One call: the panel unmounts on completion, so a separate waitFor + read could miss it.
-    const shown = await progressPanel(page)
-      .getByText(/^[1-3]\/3$/)
-      .textContent({ timeout: 10_000 })
-    rec.record('progress', { shown: shown.trim() })
-    await rec.capture(page, '03-progress')
+    await rec.capture(page, '03-triggered')
 
     const output = await resultOutput(page)
     const expectedUrl = `https://cdn.example.com/1024/${filename}`
@@ -503,8 +511,8 @@ const journeys = {
       'process-image',
       'source=server',
     )
-    expect(status === 'completed', 'details status', { status })
     rec.record('details', { fullId, status })
+    expect(status === 'completed', 'details status', { status })
     await rec.capture(page, '05-details')
     await closeDetails(page)
 
@@ -701,7 +709,7 @@ async function drive() {
     })
     process.exitCode = 1
   } finally {
-    await browser?.close()
+    await browser?.close().catch(() => {})
   }
 }
 
