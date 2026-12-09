@@ -66,7 +66,7 @@ For ad-hoc HTTP checks against the same instance: `curl -s "$URL/api/durably/run
 Everything lands in `.verify/fullstack/<run-id>/evidence/` (gitignored, survives `stop`):
 
 - `build.log`, `server.log` (server stdout/stderr, including worker errors).
-- `build.log` is appended per launch; `server.log` is appended by every server started with this run id.
+- `build.log` is appended per build (no entry with `--skip-build`); `server.log` is appended by every server started with this run id, with a header per launch.
 - `<journey>/<tag>/` per drive attempt, where `<tag>` is `<run-id>-<base36 time>-<drive pid>` (printed as `evidence` in the drive output). A rerun gets a new directory and never overwrites an earlier attempt.
 - `<journey>/<tag>/journey.jsonl`: one line per action and observation (inputs used, run IDs, API response, DB rows, console errors, result or failure).
 - `<journey>/<tag>/NN-<label>.png` (full-page screenshot) and `NN-<label>.aria.txt` (ARIA snapshot of `<body>`) at each checkpoint; `zz-failure.*` on failure. If Playwright or Chromium fails to start, drive still prints `"ok": false` JSON and records the failure.
@@ -74,7 +74,7 @@ Everything lands in `.verify/fullstack/<run-id>/evidence/` (gitignored, survives
 Proof standards:
 
 - Drive the real user path: the form and dashboard buttons. Do not call `/api/durably/trigger` to create the run you then claim the UI handled.
-- Capture the action and the resulting state (triggered → progress → completed), not only the final screen.
+- Capture the action and each resulting state (progress, triggered run, completed), not only the final screen. Live progress is short-lived, so `process-image` reads it first and keeps the progress panel's own ARIA snapshot (`02-progress-panel.aria.txt`) as the proof; the full-page `02-progress` capture right after it may already show completion.
 - Verify side effects through a second view. Every journey identifies its run by full ID (from the API), opens that exact run's `Run Details`, re-reads it via `GET /api/durably/run`, and reads SQLite directly (`durably_runs`, `durably_run_labels`, `durably_logs`; read-only, 5 s busy timeout). `process-image` and `run-history` also reload the page to prove persistence. Each feature file lists its exact proof.
 - Jobs in this example are simulated (delays and random numbers, no network); there is nothing external to mock. `data-sync` fails each item with 10% probability, so assert `synced + failed === 10`, not specific counts.
 - Report `consoleErrors` from the drive output; a passing journey with console errors is a finding.
@@ -85,7 +85,7 @@ Proof standards:
 node $S stop my-check
 ```
 
-Sends SIGKILL to the PID recorded at launch only if that PID still has the start time and command line recorded at launch. If the PID is gone, it kills nothing and reports `"killed": false`. If the PID is alive but belongs to a different process, or `ps` cannot read it, it kills nothing, keeps `instance/`, and exits with `"ok": false`. When you have confirmed the launched server is gone (for example after a reboot) and the PID now belongs to something else, delete `.verify/fullstack/<run-id>/instance` by hand; never kill that PID. SIGKILL because `react-router-serve` does not exit on SIGTERM while Durably's worker timers run. After a kill, or when the process had already exited, it deletes `instance/` (DB, state) and keeps `evidence/`. Run it after every attempt, including failed ones. Never `pkill node` or kill by port. To discard old evidence: `rm -rf .verify/fullstack/<run-id>` once its instance is stopped.
+Sends SIGKILL to the PID recorded at launch only if that PID still has the start time and command line recorded at launch. If the PID is gone, it kills nothing and reports `"killed": false`. If the PID is alive (any `kill -0` result other than "no such process", including a permission error) but belongs to a different process, or `ps` cannot read it, it kills nothing, keeps `instance/`, and exits with `"ok": false`. When you have confirmed the launched server is gone (for example after a reboot) and the PID now belongs to something else, delete `.verify/fullstack/<run-id>/instance` by hand; never kill that PID. SIGKILL because `react-router-serve` does not exit on SIGTERM while Durably's worker timers run. After a kill, or when the process had already exited, it deletes `instance/` (DB, state) and keeps `evidence/`. Run it after every attempt, including failed ones. Never `pkill node` or kill by port. To discard old evidence: `rm -rf .verify/fullstack/<run-id>` once its instance is stopped.
 
 ## Feature map
 

@@ -64,12 +64,14 @@ function freePort() {
   })
 }
 
+// Only ESRCH means "no such process". EPERM (another user, or a sandbox that blocks
+// signals) means the PID exists but we may not signal it: treat it as alive.
 function isAlive(pid) {
   try {
     process.kill(pid, 0)
     return true
-  } catch {
-    return false
+  } catch (error) {
+    return error.code !== 'ESRCH'
   }
 }
 
@@ -247,8 +249,8 @@ function stop() {
   if (identity === null && isAlive(state.pid)) {
     // ps failed (not "no such process"): we cannot tell whose PID this is, so keep everything.
     fail(
-      'cannot read the identity of the recorded PID (ps failed); nothing killed, state kept',
-      { pid: state.pid, state: paths.state },
+      'cannot read the identity of the recorded PID (ps failed); nothing killed, state kept. Run stop from a shell where ps works; if the launched server is confirmed gone, delete `instance` by hand',
+      { instance: paths.instance, pid: state.pid, state: paths.state },
     )
   }
   if (identity !== null && identity !== state.identity) {
@@ -303,7 +305,8 @@ function journeyRecorder(evidenceDir, name, tag) {
     )
     record('capture', { label })
   }
-  return { dir, record, capture }
+  const writeFile = (name, text) => writeFileSync(join(dir, name), text)
+  return { dir, record, capture, writeFile }
 }
 
 function expect(condition, message, data) {
@@ -470,10 +473,15 @@ const journeys = {
     await submit(page, 'Process Image')
     // SSE progress first: the live panel exists only while the run is leased (~1.5 s),
     // so read it before any API call or capture. One call, since it unmounts on completion.
-    const shown = await progressPanel(page)
-      .getByText(/^[1-3]\/3$/)
-      .textContent({ timeout: 10_000 })
-    rec.record('progress', { shown: shown.trim() })
+    // The panel's ARIA snapshot is the proof: taken in the same call that finds it, so it
+    // cannot miss the panel. The full-page screenshot after it is best-effort context.
+    const panelAria = await progressPanel(page).ariaSnapshot({
+      timeout: 10_000,
+    })
+    rec.writeFile('02-progress-panel.aria.txt', panelAria)
+    const shown = panelAria.match(/\b([1-3])\/3\b/)?.[0]
+    rec.record('progress', { shown, panelAria })
+    expect(shown, 'progress panel did not show n/3', { panelAria })
     await rec.capture(page, '02-progress')
 
     const shortId = await triggeredShortId(page)
