@@ -1063,3 +1063,17 @@ test('interrupting model preflight stops its detached child', async (context) =>
   assert.throws(() => process.kill(preflightPid, 0), { code: 'ESRCH' })
   await assert.rejects(readFile(join(output, 'state.json')))
 })
+
+test('audit image uses the Node.js and pnpm versions the repository declares', async () => {
+  const manifest = JSON.parse(
+    await readFile(join(worktree, 'package.json'), 'utf8'),
+  )
+  const dockerfile = await readFile(
+    join(worktree, 'scripts/shannon-fullstack/Dockerfile.audit'),
+    'utf8',
+  )
+  const node = dockerfile.match(/^FROM node:(\d+\.\d+\.\d+)-/m)?.[1]
+  const pnpm = dockerfile.match(/npm install -g pnpm@(\d+\.\d+\.\d+)/)?.[1]
+  assert.equal(node, manifest.devEngines.runtime.version)
+  assert.equal(`pnpm@${pnpm}`, manifest.packageManager)
+})
