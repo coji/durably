@@ -1,0 +1,35 @@
+# Process an image
+
+A user enters a filename and width, submits the Image Processing form, watches the run move through download, resize and upload with a progress bar and log lines, and sees the resulting CDN URL. The run then appears as `completed` in Run History and survives a page reload.
+
+## Sub-features
+
+- `image-submit` triggers a `process-image` run through the page's server action with label `source=server`.
+- `image-progress` shows `Waiting to start...`, then a progress bar `n/3` with the step message, streamed over SSE.
+- `image-result` shows `Completed!` with `{ url, size }` and a `Logs` panel.
+- `image-history` lists the run in Run History with status, label, step count, and details.
+
+## How to get to it (user POV)
+
+- Open `/`. The `Image Processing` tab is selected by default; choose it explicitly after using `Data Sync`.
+- Edit `Filename` and `Width` (100 to 4000), then choose `Process Image`.
+
+## Driving it with verify.mjs
+
+Preconditions:
+
+- `doctor <run-id>` reports `"ok": true`.
+
+- **Open form.** Run `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> process-image`. The journey loads `/`, waits for heading `Durably - Full-Stack React Router`, and chooses `Image Processing`. Checkpoint `01-initial`.
+- **Submit.** It fills `Filename` with `verify-<tag>.jpg`, `Width` with `1024`, chooses `Process Image`, and waits for the POST to `*.data`. Text `Triggered: <8 chars>` appears. Checkpoint `02-triggered`.
+- **Result.** `Completed!` appears within 20 s; its JSON has `url` equal to `https://cdn.example.com/1024/verify-<tag>.jpg`. The `Logs` panel contains `Uploaded to: <that url>`. Checkpoint `03-completed`.
+- **History and details.** The journey finds the run via `GET /api/durably/runs?jobName=process-image` by `input.filename`, then the table row with `<8 chars>...`, `process-image`, `source=server` shows `completed`. `View` opens `Run Details` whose `ID:` starts with the same 8 chars. Checkpoint `04-details`.
+- **Persistence.** After reload the row still shows `completed`. Checkpoint `05-after-reload`.
+- **Proof.** `GET /api/durably/run?runId=<id>` returns `status: completed` and the same `output.url`; `durably_runs` has `job_name = process-image`, `status = completed`; `durably_run_labels` has `source=server`. All recorded in `journey.jsonl` as `second-view`. The drive output has `"ok": true` and an empty `consoleErrors`.
+
+## Gotchas
+
+- The progress bar is only rendered while the run is `leased`; the job takes about 1.5 s, so a screenshot may land after completion. Assert the result, not the bar.
+- Step outputs are deleted when the run completes (`preserveSteps` default `false`), so `Run Details` shows no `Steps` list and `GET /api/durably/steps` returns `[]`. The table's `Steps` column (`3`) comes from the run's completed step count. Do not treat an empty steps list as failure.
+- `size` is random (based on a random download size). Assert `url`, not `size`.
+- Several `process-image` runs created within about 256 ms share the 8-character ID prefix the table shows. Identify the run by its filename via the API first.

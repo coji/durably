@@ -129,6 +129,7 @@ Use the non-takt `spec-implement-accept` skill and `docs/workflow/code-review.md
 - **release-check** - Pre-release integrity check for API changes and spec updates (`.claude/skills/release-check/`)
 - **doc-check** - Documentation update checklist after API changes (`.claude/skills/doc-check/`)
 - **spec-implement-accept** - Non-takt implementation workflow that opens a Draft PR, runs the blocker review/fix loop, and marks Ready only after the final gate (`.claude/skills/spec-implement-accept/`)
+- **verify-fullstack** - Launch `examples/fullstack` on a disposable port and DB, drive it with Playwright, and capture UI, API, and DB evidence (`.claude/skills/verify-fullstack/`)
 - **code-review** - Codex eight-perspective read-only review track used by the Draft-to-Ready gate (`.agents/skills/code-review/`)
 
 The local agent factory (formerly `examples/local-agent-loop`) now lives in [coji/durably-factory](https://github.com/coji/durably-factory), with its `factory` skill.
