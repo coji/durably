@@ -20,14 +20,14 @@ Preconditions:
 - `doctor <run-id>` reports `"ok": true`.
 
 - **Submit.** Run `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> data-sync`. The journey chooses `Data Sync`, fills `User ID` with `verify-user-<tag>`, chooses `Start Sync`, and waits for the action response. `Triggered: <8 chars>` appears.
-- **Resubmit while active.** It chooses `Start Sync` again immediately. `Triggered:` shows the same 8 chars. Checkpoint `01-resubmitted`.
+- **Resubmit while active.** It chooses `Start Sync` again immediately. `Triggered:` shows the same 8 chars, and `GET /api/durably/runs?jobName=data-sync&label.userId=verify-user-<tag>` returns exactly one run. Checkpoint `01-resubmitted`.
 - **Result.** `Completed!` appears within 20 s with `synced + failed === 10`, and the log line `Sync complete: <synced> synced, <failed> failed` is visible. Checkpoint `02-completed`.
-- **History.** The row with chip `userId=verify-user-<tag>` shows `completed`; `View` yields the full ID.
-- **Proof.** `GET /api/durably/runs?jobName=data-sync&label.userId=verify-user-<tag>` returns exactly one run with that ID (the resubmit created nothing new), and `durably_runs` has it as `completed`. Recorded as `second-view` in `journey.jsonl`.
+- **History.** The row with chip `userId=verify-user-<tag>` shows `completed`; `Run Details` for that exact ID shows `Status: completed`. Checkpoint `03-details`.
+- **Proof.** `GET /api/durably/run?runId=<id>` returns the same `synced` count and `labels.userId`, and `durably_runs` has the run as `completed`. Recorded as `second-view` in `journey.jsonl`.
 
 ## Gotchas
 
 - Each item fails with 10% probability, so `failed` is usually 0 or 1 and a `warn` log `Failed to sync item: item-N` may appear. Assert the sum.
-- The resubmit only coalesces while the first run is still pending or leased (about 1.5 s). If the machine is slow enough that the first run finished before the second submit, a second run is correct behavior and the journey reports `resubmit must reuse the active run`; rerun once before calling it a bug, and check `server.log`.
+- The resubmit only coalesces while the first run is still pending or leased (about 1.5 s). If the machine is slow enough that the first run finished before the second submit, a second run is correct behavior and the journey reports `resubmit must reuse the active run (did the first run finish before the second submit?)` with both IDs and statuses; rerun once before calling it a bug, and check `server.log`.
 - Reusing a `userId` across attempts on the same instance mixes runs; the journey's unique tag prevents this. Do the same in manual checks.
 - The `Triggered:` text is from the last action response; read it only after the POST to `*.data` returns.

@@ -22,15 +22,15 @@ Preconditions:
 - `doctor <run-id>` reports `"ok": true`.
 
 - **Create an active run.** Run `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> run-history`. The journey starts a data sync for `verify-cancel-<tag>`.
-- **Cancel.** It chooses `Cancel` in the row with chip `userId=verify-cancel-<tag>` within 5 s. That row shows `cancelled`. Checkpoint `01-cancelled`. `View` gives the full ID.
+- **Cancel.** It gets the run's full ID from `GET /api/durably/runs?...&label.userId=verify-cancel-<tag>`, then chooses `Cancel` in the row with chip `userId=verify-cancel-<tag>` within 5 s. That row shows `cancelled`, and `Run Details` for that exact ID shows `Status: cancelled`. Checkpoint `01-cancelled`.
 - **Retrigger.** It chooses `Retrigger` in the cancelled row. `GET /api/durably/runs?jobName=data-sync&label.userId=verify-cancel-<tag>` returns a second run with a different ID, and the table shows two rows with that chip. Checkpoint `02-retriggered`.
 - **Delete.** It chooses `Delete` in the cancelled row. That row detaches and one row with the chip remains. Checkpoint `03-deleted`.
-- **Proof.** `GET /api/durably/run?runId=<cancelled id>` returns 404 and `durably_runs` has no row for it. Recorded as `deleted` in `journey.jsonl`.
+- **Proof.** `GET /api/durably/run?runId=<cancelled id>` returns 404, `durably_runs` has no row for it, and after a reload exactly one row with the chip remains. Checkpoint `03-deleted-after-reload`; recorded as `deleted` in `journey.jsonl`.
 - **Not scripted yet:** `history-paging` (needs more than 6 runs) and a `failed` run's `Retrigger` (no job in this example fails on demand). Verify paging manually by running journeys until `Next →` is enabled; report failed-run retrigger as unreachable with this example's jobs.
 
 ## Gotchas
 
-- Run IDs are ULIDs: runs created within about 256 ms share the first 8 characters, which is all the table shows. A retriggered run is created right after the click and can share the prefix with the run it came from. Identify rows by label plus status.
+- Run IDs are ULIDs: runs created within the same ~1 s window (1024 ms) share the first 8 characters, which is all the table shows. A retriggered run is created right after the click and usually shares the prefix with the run it came from. Identify rows by label plus status, and runs by full ID in `Run Details`.
 - `Cancel` must be chosen while the sync is still running (about 1.5 s). If the run completes first, the button disappears and the journey fails at the click; rerun.
 - After `Delete`, the details modal closes and the list refreshes; another journey's runs may shift onto the first page.
 - Only the first page receives live updates; on page 2 and later use `↻ Refresh`.

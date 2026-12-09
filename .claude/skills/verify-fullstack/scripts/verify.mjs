@@ -31,8 +31,13 @@ const fail = (message, extra = {}) => {
   process.exit(1)
 }
 
+const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
 function runPaths(runId) {
   if (!runId) fail('run id is required')
+  // Keep every path under .verify/fullstack/: no separators, no "..".
+  if (!RUN_ID_PATTERN.test(runId) || runId.includes('..'))
+    fail(`invalid run id "${runId}": use letters, digits, ".", "_", "-"`)
   const dir = join(RUNS_DIR, runId)
   return {
     dir,
@@ -68,21 +73,38 @@ function isAlive(pid) {
   }
 }
 
-function listeningPid(port) {
-  const r = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
-  return r.stdout.toString().trim().split('\n').filter(Boolean).map(Number)
+function capture(cmd, cmdArgs, options = {}) {
+  const r = spawnSync(cmd, cmdArgs, options)
+  if (r.error) throw new Error(`${cmd} failed: ${r.error.message}`)
+  return r.stdout.toString().trim()
 }
 
-function git(...gitArgs) {
-  return spawnSync('git', gitArgs, { cwd: ROOT }).stdout.toString().trim()
+function listeningPid(port) {
+  const pids = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'])
+  if (pids.error) throw new Error(`lsof failed: ${pids.error.message}`)
+  return pids.stdout.toString().trim().split('\n').filter(Boolean).map(Number)
 }
+
+const git = (...gitArgs) => capture('git', gitArgs, { cwd: ROOT })
+
+// Start time + command line identify a process; a reused PID has different values.
+function processIdentity(pid) {
+  const r = spawnSync('ps', ['-o', 'lstart=,command=', '-p', String(pid)])
+  return r.status === 0 ? r.stdout.toString().trim() : null
+}
+
+const PROBE_TIMEOUT_MS = 5000
 
 async function probe(url) {
-  const page = await fetch(url).catch((e) => ({ ok: false, error: e }))
-  const pageOk = page.ok && (await page.text()).includes(APP_TITLE)
-  const api = await fetch(`${url}/api/durably/runs?limit=1`).catch(() => null)
-  const apiBody = api?.ok ? await api.json().catch(() => null) : null
-  return { pageOk, apiOk: Array.isArray(apiBody) }
+  const get = (path) =>
+    fetch(`${url}${path}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+  const pageOk = await get('/')
+    .then(async (r) => r.ok && (await r.text()).includes(APP_TITLE))
+    .catch(() => false)
+  const apiOk = await get('/api/durably/runs?limit=1')
+    .then(async (r) => r.ok && Array.isArray(await r.json()))
+    .catch(() => false)
+  return { pageOk, apiOk }
 }
 
 async function launch() {
@@ -102,9 +124,12 @@ async function launch() {
       ['exec', 'turbo', 'run', 'build', '--filter=example-fullstack...'],
       { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
     )
-    writeFileSync(
+    // Append: a relaunch with the same run id must not erase the earlier build output.
+    appendFileSync(
       join(paths.evidence, 'build.log'),
-      build.stdout.toString() + build.stderr.toString(),
+      `\n===== build ${new Date().toISOString()} =====\n` +
+        build.stdout.toString() +
+        build.stderr.toString(),
     )
     if (build.status !== 0)
       fail('build failed', { log: join(paths.evidence, 'build.log') })
@@ -113,6 +138,8 @@ async function launch() {
     fail('examples/fullstack/build is missing; launch without --skip-build')
   }
 
+  const gitRev = git('rev-parse', 'HEAD')
+  const gitDirty = git('status', '--porcelain').length > 0
   const port = await freePort()
   const url = `http://127.0.0.1:${port}`
   const db = join(paths.instance, 'durably.db')
@@ -142,24 +169,34 @@ async function launch() {
   const state = {
     runId,
     pid: child.pid,
+    identity: processIdentity(child.pid),
     port,
     url,
     db,
-    gitRev: git('rev-parse', 'HEAD'),
-    gitDirty: git('status', '--porcelain').length > 0,
+    gitRev,
+    gitDirty,
     startedAt: new Date().toISOString(),
     evidence: paths.evidence,
   }
   writeFileSync(paths.state, JSON.stringify(state, null, 2))
 
+  // On any launch failure, kill the child we just spawned and drop its instance data.
+  const abort = (message) => {
+    if (isAlive(child.pid)) process.kill(child.pid, 'SIGKILL')
+    rmSync(paths.instance, { recursive: true, force: true })
+    fail(message, { log, ...state })
+  }
   const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
-    if (!isAlive(child.pid)) fail('server exited during startup', { log })
-    const { pageOk, apiOk } = await probe(url)
-    if (pageOk && apiOk) return out({ ok: true, ...state, log })
+    if (!isAlive(child.pid)) abort('server exited during startup')
+    // Ready only when OUR process owns the port: another listener could have taken it.
+    if (listeningPid(port).includes(child.pid)) {
+      const { pageOk, apiOk } = await probe(url)
+      if (pageOk && apiOk) return out({ ok: true, ...state, log })
+    }
     await new Promise((r) => setTimeout(r, 250))
   }
-  fail('server did not become ready within 30s', { log, ...state })
+  abort('server did not become ready within 30s')
 }
 
 async function doctor() {
@@ -172,6 +209,7 @@ async function doctor() {
   const head = git('rev-parse', 'HEAD')
   const checks = {
     processAlive: alive,
+    sameProcessAsLaunch: alive && processIdentity(state.pid) === state.identity,
     portOwnedByUs: owners.includes(state.pid),
     pageServesApp: pageOk,
     apiAnswers: apiOk,
@@ -185,15 +223,22 @@ async function doctor() {
 
 function stop() {
   const { paths, state } = readState(args[0])
-  if (isAlive(state.pid)) {
-    process.kill(state.pid, 'SIGTERM')
-    const deadline = Date.now() + 5000
-    while (isAlive(state.pid) && Date.now() < deadline)
-      spawnSync('sleep', ['0.1'])
-    if (isAlive(state.pid)) process.kill(state.pid, 'SIGKILL')
+  const identity = processIdentity(state.pid)
+  let killed = false
+  if (identity !== null && identity === state.identity) {
+    // SIGKILL: react-router-serve does not exit on SIGTERM while Durably's worker runs.
+    process.kill(state.pid, 'SIGKILL')
+    killed = true
   }
   rmSync(paths.instance, { recursive: true, force: true })
-  out({ ok: true, stopped: state.pid, evidenceKept: paths.evidence })
+  out({
+    ok: true,
+    pid: state.pid,
+    killed,
+    // Not killed: the process already exited, or its PID now belongs to another process.
+    ...(killed ? {} : { note: 'recorded process not running; nothing killed' }),
+    evidenceKept: paths.evidence,
+  })
 }
 
 // ---------- drive ----------
@@ -203,8 +248,9 @@ function loadPlaywright() {
   return req('playwright')
 }
 
-function journeyRecorder(evidenceDir, name) {
-  const dir = join(evidenceDir, name)
+// One directory per attempt, so a rerun never overwrites or mixes earlier evidence.
+function journeyRecorder(evidenceDir, name, tag) {
+  const dir = join(evidenceDir, name, tag)
   mkdirSync(dir, { recursive: true })
   const logFile = join(dir, 'journey.jsonl')
   const record = (step, data = {}) => {
@@ -230,7 +276,8 @@ function expect(condition, message, data) {
 }
 
 function readRunFromDb(db, runId) {
-  const conn = new DatabaseSync(db, { readOnly: true })
+  // The server writes with a rollback journal; wait for its lock instead of failing at once.
+  const conn = new DatabaseSync(db, { readOnly: true, timeout: 5000 })
   try {
     const run = conn
       .prepare(
@@ -267,8 +314,7 @@ async function triggeredShortId(page) {
   return (await line.locator('span').textContent()).trim()
 }
 
-// Run IDs are ULIDs: runs created within ~256 ms share the 8-char prefix the table shows.
-// Narrow rows with every distinguishing text (job name, unique label, status), never the short ID alone.
+// Narrow table rows by every given text (unique label, job name, status).
 function historyRow(page, ...texts) {
   let rows = page.getByRole('row')
   for (const t of texts) rows = rows.filter({ hasText: t })
@@ -296,15 +342,65 @@ async function listRuns(url, query) {
   return res.json()
 }
 
-async function fullIdFromDetails(row) {
-  const page = row.page()
-  await row.getByRole('button', { name: 'View' }).click()
-  await page.getByRole('heading', { name: 'Run Details' }).waitFor()
-  const value = page
-    .getByText('ID:', { exact: true })
+const detailValue = (page, label) =>
+  page
+    .getByText(label, { exact: true })
     .locator('xpath=following-sibling::span')
-  return (await value.textContent()).trim()
+    .first()
+
+// Run IDs are ULIDs, and the table shows only the first 8 chars, which are shared by
+// runs created in the same ~1 s window. Open each candidate row's details until the
+// modal shows exactly `fullId`; leave that modal open and return its status.
+async function openDetails(page, fullId, ...texts) {
+  const rows = historyRow(page, `${fullId.slice(0, 8)}...`, ...texts)
+  await rows.first().waitFor({ timeout: 10_000 })
+  const n = await rows.count()
+  for (let i = 0; i < n; i++) {
+    await rows.nth(i).getByRole('button', { name: 'View' }).click()
+    await page.getByRole('heading', { name: 'Run Details' }).waitFor()
+    if ((await detailValue(page, 'ID:').textContent()).trim() === fullId)
+      return (await detailValue(page, 'Status:').textContent()).trim()
+    await page.getByRole('button', { name: 'Close run details' }).click()
+  }
+  throw new Error(`no Run History row opens details for ${fullId}`)
 }
+
+async function closeDetails(page) {
+  await page.getByRole('button', { name: 'Close run details' }).click()
+  await page
+    .getByRole('heading', { name: 'Run Details' })
+    .waitFor({ state: 'detached' })
+}
+
+// Poll the API until `predicate` holds for the run list (runs appear asynchronously).
+async function waitForRuns(url, query, predicate, message) {
+  const deadline = Date.now() + 10_000
+  let runs = []
+  while (Date.now() < deadline) {
+    runs = await listRuns(url, query)
+    if (predicate(runs)) return runs
+    await new Promise((r) => setTimeout(r, 200))
+  }
+  throw new Error(`${message} :: ${JSON.stringify(runs.map((r) => r.id))}`)
+}
+
+async function resultOutput(page) {
+  await page.getByText('Completed!').waitFor({ timeout: 20_000 })
+  return JSON.parse(
+    await page
+      .getByText('Completed!')
+      .locator('xpath=..')
+      .locator('pre')
+      .textContent(),
+  )
+}
+
+// The live progress panel (not the Run History table, which also has a Progress column).
+const progressPanel = (page) =>
+  page
+    .locator('section')
+    .filter({ has: page.getByText('Progress', { exact: true }) })
+    .filter({ hasNot: page.getByRole('table') })
 
 async function expectRowCount(rows, n) {
   const deadline = Date.now() + 10_000
@@ -321,63 +417,61 @@ const journeys = {
     const filename = `verify-${tag}.jpg`
     await page.goto(state.url)
     await page.getByRole('heading', { name: APP_TITLE }).waitFor()
+    await page.getByRole('button', { name: 'Image Processing' }).click()
     await rec.capture(page, '01-initial')
 
-    await page.getByRole('button', { name: 'Image Processing' }).click()
     await page.getByLabel('Filename').fill(filename)
     await page.getByLabel('Width').fill('1024')
     rec.record('submit', { filename, width: 1024 })
     await submit(page, 'Process Image')
     const shortId = await triggeredShortId(page)
-    rec.record('triggered', { shortId })
+    const [mine] = await waitForRuns(
+      state.url,
+      { jobName: 'process-image' },
+      (runs) => runs.some((r) => r.input?.filename === filename),
+      'run for this filename not found via API',
+    ).then((runs) => runs.filter((r) => r.input?.filename === filename))
+    const fullId = mine.id
+    expect(fullId.startsWith(shortId), 'Triggered: does not match the run', {
+      shortId,
+      fullId,
+    })
+    rec.record('triggered', { shortId, fullId })
     await rec.capture(page, '02-triggered')
 
-    await page.getByText('Completed!').waitFor({ timeout: 20_000 })
-    const outputText = await page
-      .getByText('Completed!')
-      .locator('xpath=..')
-      .locator('pre')
-      .textContent()
-    const output = JSON.parse(outputText)
+    // SSE progress: the live panel shows n/3 while the run is leased.
+    const progress = progressPanel(page).getByText(/^[1-3]\/3$/)
+    await progress.waitFor({ timeout: 10_000 })
+    rec.record('progress', { shown: (await progress.textContent()).trim() })
+    await rec.capture(page, '03-progress')
+
+    const output = await resultOutput(page)
     const expectedUrl = `https://cdn.example.com/1024/${filename}`
     expect(output.url === expectedUrl, 'output url mismatch', output)
     await page.getByRole('heading', { name: 'Logs' }).waitFor()
     await page.getByText(`Uploaded to: ${expectedUrl}`).waitFor()
     rec.record('completed', { output })
-    await rec.capture(page, '03-completed')
+    await rec.capture(page, '04-completed')
 
-    const [mine] = (
-      await listRuns(state.url, { jobName: 'process-image' })
-    ).filter((r) => r.input?.filename === filename)
-    expect(
-      mine?.id.startsWith(shortId),
-      'run for this filename not found via API',
-      mine,
-    )
-    const fullId = mine.id
-    const row = historyRow(
+    await historyRow(page, `${shortId}...`, 'process-image', 'completed')
+      .first()
+      .waitFor({ timeout: 10_000 })
+    const status = await openDetails(
       page,
-      `${shortId}...`,
+      fullId,
       'process-image',
       'source=server',
     )
-    await row
-      .getByText('completed', { exact: true })
-      .waitFor({ timeout: 10_000 })
-    expect(
-      (await fullIdFromDetails(row.first())).startsWith(shortId),
-      'details ID mismatch',
-    )
-    rec.record('details', { fullId })
-    await rec.capture(page, '04-details')
-    await page.getByRole('button', { name: 'Close run details' }).click()
+    expect(status === 'completed', 'details status', { status })
+    rec.record('details', { fullId, status })
+    await rec.capture(page, '05-details')
+    await closeDetails(page)
 
     await page.reload()
-    await historyRow(page, `${shortId}...`, 'process-image')
-      .first()
-      .getByText('completed', { exact: true })
-      .waitFor()
-    await rec.capture(page, '05-after-reload')
+    const afterReload = await openDetails(page, fullId, 'process-image')
+    expect(afterReload === 'completed', 'status after reload', { afterReload })
+    await rec.capture(page, '06-after-reload')
+    await closeDetails(page)
 
     const api = await fetchRun(state.url, fullId)
     expect(
@@ -408,6 +502,7 @@ const journeys = {
   // Feature: data-sync.md
   async 'data-sync'({ page, state, rec, tag }) {
     const userId = `verify-user-${tag}`
+    const byUser = { jobName: 'data-sync', 'label.userId': userId }
     await page.goto(state.url)
     await page.getByRole('button', { name: 'Data Sync' }).click()
     await page.getByLabel('User ID').fill(userId)
@@ -420,15 +515,20 @@ const journeys = {
     const secondId = await triggeredShortId(page)
     rec.record('resubmitted', { shortId: secondId })
     await rec.capture(page, '01-resubmitted')
-
-    await page.getByText('Completed!').waitFor({ timeout: 20_000 })
-    const output = JSON.parse(
-      await page
-        .getByText('Completed!')
-        .locator('xpath=..')
-        .locator('pre')
-        .textContent(),
+    const runs = await listRuns(state.url, byUser)
+    rec.record('runs-after-resubmit', { runs })
+    expect(
+      runs.length === 1 && firstId === secondId,
+      'resubmit must reuse the active run (did the first run finish before the second submit?)',
+      {
+        firstId,
+        secondId,
+        runs: runs.map((r) => ({ id: r.id, status: r.status })),
+      },
     )
+    const fullId = runs[0].id
+
+    const output = await resultOutput(page)
     expect(
       output.synced + output.failed === 10,
       'synced + failed must be 10',
@@ -441,23 +541,23 @@ const journeys = {
       .waitFor()
     await rec.capture(page, '02-completed')
 
-    const row = historyRow(page, `userId=${userId}`)
-    await row
-      .getByText('completed', { exact: true })
-      .waitFor({ timeout: 10_000 })
-    const fullId = await fullIdFromDetails(row)
-    await page.getByRole('button', { name: 'Close run details' }).click()
-
-    const runs = await listRuns(state.url, {
-      jobName: 'data-sync',
-      'label.userId': userId,
+    await historyRow(page, `userId=${userId}`, 'completed').waitFor({
+      timeout: 10_000,
     })
+    const status = await openDetails(page, fullId, `userId=${userId}`)
+    expect(status === 'completed', 'details status', { status })
+    await rec.capture(page, '03-details')
+    await closeDetails(page)
+
+    const api = await fetchRun(state.url, fullId)
     const db = readRunFromDb(state.db, fullId)
-    rec.record('second-view', { firstId, secondId, runs, db })
+    rec.record('second-view', { api, db })
     expect(
-      runs.length === 1 && runs[0].id === fullId,
-      'resubmit must reuse the active run',
-      runs,
+      api.status === 200 &&
+        api.body.output?.synced === output.synced &&
+        api.body.labels?.userId === userId,
+      'API run mismatch',
+      api,
     )
     expect(db.run?.status === 'completed', 'DB run not completed', db)
     return { runId: fullId, output, coalesced: true }
@@ -466,34 +566,38 @@ const journeys = {
   // Feature: run-history.md
   async 'run-history'({ page, state, rec, tag }) {
     const userId = `verify-cancel-${tag}`
+    const byUser = { jobName: 'data-sync', 'label.userId': userId }
+    const label = `userId=${userId}`
     await page.goto(state.url)
     await page.getByRole('button', { name: 'Data Sync' }).click()
     await page.getByLabel('User ID').fill(userId)
     await submit(page, 'Start Sync')
     const shortId = await triggeredShortId(page)
-    const label = `userId=${userId}`
+    const [{ id: fullId }] = await waitForRuns(
+      state.url,
+      byUser,
+      (runs) => runs.length === 1,
+      'triggered run not found via API',
+    )
     await historyRow(page, label)
       .getByRole('button', { name: 'Cancel' })
       .click({ timeout: 5_000 })
     const cancelledRow = historyRow(page, label, 'cancelled')
     await cancelledRow.waitFor({ timeout: 10_000 })
-    rec.record('cancelled', { shortId })
+    rec.record('cancelled', { shortId, fullId })
     await rec.capture(page, '01-cancelled')
-    const fullId = await fullIdFromDetails(cancelledRow)
-    await page.getByRole('button', { name: 'Close run details' }).click()
+    const status = await openDetails(page, fullId, label)
+    expect(status === 'cancelled', 'details status', { status })
+    await closeDetails(page)
 
     await cancelledRow.getByRole('button', { name: 'Retrigger' }).click()
-    let newId = null
-    const deadline = Date.now() + 10_000
-    while (!newId && Date.now() < deadline) {
-      const runs = await listRuns(state.url, {
-        jobName: 'data-sync',
-        'label.userId': userId,
-      })
-      newId = runs.find((r) => r.id !== fullId)?.id ?? null
-      if (!newId) await page.waitForTimeout(200)
-    }
-    expect(newId, 'retrigger did not create a new run')
+    const runs = await waitForRuns(
+      state.url,
+      byUser,
+      (rs) => rs.some((r) => r.id !== fullId),
+      'retrigger did not create a new run',
+    )
+    const newId = runs.find((r) => r.id !== fullId).id
     await expectRowCount(historyRow(page, label), 2)
     rec.record('retriggered', { from: fullId, newId })
     await rec.capture(page, '02-retriggered')
@@ -505,8 +609,10 @@ const journeys = {
     const db = readRunFromDb(state.db, fullId)
     expect(api.status === 404, 'deleted run still served', api)
     expect(!db.run, 'deleted run still in DB', db)
+    await page.reload()
+    await expectRowCount(historyRow(page, label), 1)
     rec.record('deleted', { fullId, api, db })
-    await rec.capture(page, '03-deleted')
+    await rec.capture(page, '03-deleted-after-reload')
     return { cancelled: fullId, retriggered: newId }
   },
 }
@@ -517,28 +623,26 @@ async function drive() {
   if (!journey)
     fail(`unknown journey "${name}"`, { journeys: Object.keys(journeys) })
   const { state } = readState(runId)
-  const rec = journeyRecorder(state.evidence, name)
-  const { chromium } = loadPlaywright()
-  const browser = await chromium.launch({
-    headless: !args.includes('--headed'),
-  })
-  const page = await browser.newPage({
-    viewport: { width: 1400, height: 1000 },
-  })
+  const tag = `${state.runId}-${Date.now().toString(36)}`
+  const rec = journeyRecorder(state.evidence, name, tag)
+  rec.record('start', { tag })
   const consoleErrors = []
-  page.on(
-    'console',
-    (m) => m.type() === 'error' && consoleErrors.push(m.text()),
-  )
-  page.on('pageerror', (e) => consoleErrors.push(String(e)))
+  let browser
+  let page
   try {
-    const tag = `${state.runId}-${Date.now().toString(36)}`
-    rec.record('start', { tag })
+    const { chromium } = loadPlaywright()
+    browser = await chromium.launch({ headless: !args.includes('--headed') })
+    page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
+    page.on(
+      'console',
+      (m) => m.type() === 'error' && consoleErrors.push(m.text()),
+    )
+    page.on('pageerror', (e) => consoleErrors.push(String(e)))
     const result = await journey({ page, state, rec, tag })
     rec.record('result', { result, consoleErrors })
     out({ ok: true, journey: name, result, consoleErrors, evidence: rec.dir })
   } catch (error) {
-    await rec.capture(page, 'zz-failure').catch(() => {})
+    if (page) await rec.capture(page, 'zz-failure').catch(() => {})
     rec.record('failure', { error: String(error), consoleErrors })
     out({
       ok: false,
@@ -549,7 +653,7 @@ async function drive() {
     })
     process.exitCode = 1
   } finally {
-    await browser.close()
+    await browser?.close()
   }
 }
 

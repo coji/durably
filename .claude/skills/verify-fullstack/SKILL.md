@@ -28,7 +28,8 @@ node $S launch my-check
 - Runs `pnpm exec turbo run build --filter=example-fullstack...` (builds `@coji/durably`, `@coji/durably-react`, then the app; the app imports the packages' `dist/`, so a source change is invisible until rebuilt). Build output goes to `.verify/fullstack/<run-id>/evidence/build.log`. Pass `--skip-build` only when nothing changed since the last build.
 - Starts `react-router-serve ./build/server/index.js` with `NODE_ENV=production`, `HOST=127.0.0.1`, a free random `PORT`, and `DATABASE_URL=file:.verify/fullstack/<run-id>/instance/durably.db` (fresh, empty). `durably.init()` runs migrations and starts the worker at module load; no seed data is needed.
 - Ready means: `GET /` contains `Durably - Full-Stack React Router` **and** `GET /api/durably/runs?limit=1` returns a JSON array (the handler answered from the migrated DB). Launch polls for both for 30 s, then prints `url`, `pid`, `port`, `db`, `gitRev`, `gitDirty`.
-- Omit the run id to get a timestamped one. Reusing an id that still has a live instance is refused.
+- Omit the run id to get a timestamped one. Run ids may contain only letters, digits, `.`, `_`, `-` (no `..`), so everything stays under `.verify/fullstack/`. Reusing an id that still has a live instance is refused.
+- Readiness also requires that the launched PID owns the port (`lsof`), so a foreign listener on the same port cannot pass. Each probe request times out after 5 s. If the server exits or is not ready within 30 s, launch kills the process it started, deletes `instance/`, keeps `evidence/`, and exits non-zero.
 
 Isolation: instances are independent (own port, own DB, own evidence dir), so several can run side by side. The one shared thing is `examples/fullstack/build/`: do not run two `launch` builds at the same time, and an instance keeps serving the bundle it loaded at start, so relaunch after rebuilding. Never drive `pnpm dev` or any server you did not launch with this script; `examples/fullstack/local.db` is the developer's own data.
 
@@ -38,7 +39,7 @@ Isolation: instances are independent (own port, own DB, own evidence dir), so se
 node $S doctor my-check
 ```
 
-Checks, read-only: our PID is alive, our PID owns the listening port (`lsof`), `/` serves the app title, `/api/durably/runs` answers JSON, the git HEAD is the one recorded at launch, and the DB file exists. Run it first whenever a journey fails oddly. `sameGitRevAsLaunch: false` means you committed or switched branches since launch; `gitDirty` in the state tells you uncommitted changes were part of the build. Neither proves the build matches the current working tree: rebuild (launch again) after editing source.
+Checks, read-only: our PID is alive, the process with that PID has the same start time and command line as at launch (`ps -o lstart=,command=`, so a reused PID is not mistaken for ours), our PID owns the listening port (`lsof`), `/` serves the app title, `/api/durably/runs` answers JSON, the git HEAD is the one recorded at launch, and the DB file exists. Run it first whenever a journey fails oddly. `sameGitRevAsLaunch: false` means you committed or switched branches since launch; `gitDirty` in the state tells you uncommitted changes were part of the build. Neither proves the build matches the current working tree: rebuild (launch again) after editing source.
 
 ## Drive
 
@@ -65,14 +66,16 @@ For ad-hoc HTTP checks against the same instance: `curl -s "$URL/api/durably/run
 Everything lands in `.verify/fullstack/<run-id>/evidence/` (gitignored, survives `stop`):
 
 - `build.log`, `server.log` (server stdout/stderr, including worker errors).
-- `<journey>/journey.jsonl`: one line per action and observation (inputs used, run IDs, API response, DB rows, console errors, result or failure).
-- `<journey>/NN-<label>.png` (full-page screenshot) and `NN-<label>.aria.txt` (ARIA snapshot of `<body>`) at each checkpoint; `zz-failure.*` on failure.
+- `build.log` is appended per launch; `server.log` is appended by every server started with this run id.
+- `<journey>/<tag>/` per drive attempt, where `<tag>` is `<run-id>-<base36 time>` (printed as `evidence` in the drive output). A rerun gets a new directory and never overwrites an earlier attempt.
+- `<journey>/<tag>/journey.jsonl`: one line per action and observation (inputs used, run IDs, API response, DB rows, console errors, result or failure).
+- `<journey>/<tag>/NN-<label>.png` (full-page screenshot) and `NN-<label>.aria.txt` (ARIA snapshot of `<body>`) at each checkpoint; `zz-failure.*` on failure. If Playwright or Chromium fails to start, drive still prints `"ok": false` JSON and records the failure.
 
 Proof standards:
 
 - Drive the real user path: the form and dashboard buttons. Do not call `/api/durably/trigger` to create the run you then claim the UI handled.
 - Capture the action and the resulting state (triggered → progress → completed), not only the final screen.
-- Verify side effects through a second view: the journeys re-read the run via `GET /api/durably/run` and directly from SQLite (`durably_runs`, `durably_run_labels`, `durably_logs`), and reload the page to prove persistence.
+- Verify side effects through a second view. Every journey identifies its run by full ID (from the API), opens that exact run's `Run Details`, re-reads it via `GET /api/durably/run`, and reads SQLite directly (`durably_runs`, `durably_run_labels`, `durably_logs`; read-only, 5 s busy timeout). `process-image` and `run-history` also reload the page to prove persistence. Each feature file lists its exact proof.
 - Jobs in this example are simulated (delays and random numbers, no network); there is nothing external to mock. `data-sync` fails each item with 10% probability, so assert `synced + failed === 10`, not specific counts.
 - Report `consoleErrors` from the drive output; a passing journey with console errors is a finding.
 
@@ -82,7 +85,7 @@ Proof standards:
 node $S stop my-check
 ```
 
-Kills only the PID recorded at launch (SIGTERM, then SIGKILL after 5 s), deletes `instance/` (DB, state), and keeps `evidence/`. Run it after every attempt, including failed ones. Never `pkill node` or kill by port. To discard old evidence: `rm -rf .verify/fullstack/<run-id>` once its instance is stopped.
+Sends SIGKILL to the PID recorded at launch only if that PID still has the start time and command line recorded at launch; otherwise it kills nothing and reports `"killed": false`. SIGKILL because `react-router-serve` does not exit on SIGTERM while Durably's worker timers run. Then it deletes `instance/` (DB, state) and keeps `evidence/`. Run it after every attempt, including failed ones. Never `pkill node` or kill by port. To discard old evidence: `rm -rf .verify/fullstack/<run-id>` once its instance is stopped.
 
 ## Feature map
 

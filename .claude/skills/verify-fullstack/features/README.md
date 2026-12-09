@@ -14,12 +14,12 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Browser actions go through `node .claude/skills/verify-fullstack/scripts/verify.mjs drive <run-id> <journey>`; each journey opens a fresh headless browser at `/`.
 - Prefer accessible names and visible text (`getByRole`, `getByLabel`) over CSS selectors.
 - Each journey invocation uses a unique tag (`<run-id>-<base36 time>`) in its filename or `userId`, so repeated or failed attempts on the same instance do not collide.
-- Locate a Run History row by its unique label or job name plus status, never by the 8-character ID alone (see Gotchas in each file).
+- Get the full run ID from the API, then open `Run Details` for rows whose 8-character prefix matches until the modal shows that exact ID. The table shows only the first 8 characters of a ULID, which runs created within the same ~1 s window share.
 - HTTP checks use `curl` against the `url` printed by `launch`.
 
 ## Proof and skip reporting
 
-- UI proof: screenshots and ARIA snapshots at each checkpoint in `.verify/fullstack/<run-id>/evidence/<journey>/`.
+- UI proof: screenshots and ARIA snapshots at each checkpoint in `.verify/fullstack/<run-id>/evidence/<journey>/<tag>/` (one directory per attempt).
 - Mutation proof: a second view of the stored state, via `GET /api/durably/run`, the SQLite DB, or a page reload.
 - Record the journey name and run IDs (`journey.jsonl` does this) with every artifact.
 - Report a journey that could not reach a state with the attempted command and the unmet precondition. Do not report a skipped entry point as verified through a different path.
